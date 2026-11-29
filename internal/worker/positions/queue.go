@@ -13,9 +13,10 @@ import (
 type EnqueueResult string
 
 const (
-	Queued    EnqueueResult = "queued"
-	Duplicate EnqueueResult = "duplicate"
-	Dropped   EnqueueResult = "dropped"
+	Queued            EnqueueResult = "queued"
+	Duplicate         EnqueueResult = "duplicate"
+	Dropped           EnqueueResult = "dropped"
+	skippedDuringScan EnqueueResult = "skipped"
 )
 
 type task struct {
@@ -25,11 +26,12 @@ type task struct {
 }
 
 type Queue struct {
-	mu      sync.Mutex
-	tasks   chan *task
-	pending map[uuid.UUID]*task
-	events  queueEvents
-	closed  bool
+	mu                  sync.Mutex
+	tasks               chan *task
+	pending             map[uuid.UUID]*task
+	cancelledDuringScan map[uuid.UUID]struct{}
+	events              queueEvents
+	closed              bool
 }
 
 func NewQueue(size int, events queueEvents) *Queue {
@@ -40,8 +42,24 @@ func NewQueue(size int, events queueEvents) *Queue {
 	}
 }
 
+func (q *Queue) beginScan() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.cancelledDuringScan = make(map[uuid.UUID]struct{})
+}
+
+func (q *Queue) endScan() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.cancelledDuringScan = nil
+}
+
 func (q *Queue) Enqueue(ctx context.Context, trip model.StaleTrip) EnqueueResult {
 	q.mu.Lock()
+	if _, cancelled := q.cancelledDuringScan[trip.TripID]; cancelled {
+		q.mu.Unlock()
+		return skippedDuringScan
+	}
 	result := Dropped
 	if _, exists := q.pending[trip.TripID]; exists {
 		result = Duplicate
@@ -62,6 +80,9 @@ func (q *Queue) Enqueue(ctx context.Context, trip model.StaleTrip) EnqueueResult
 
 func (q *Queue) Cancel(tripID uuid.UUID) {
 	q.mu.Lock()
+	if q.cancelledDuringScan != nil {
+		q.cancelledDuringScan[tripID] = struct{}{}
+	}
 	if item := q.pending[tripID]; item != nil && !item.processing {
 		delete(q.pending, tripID)
 	}

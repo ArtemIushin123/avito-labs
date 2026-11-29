@@ -96,6 +96,9 @@ func (s *Scanner) scan(ctx context.Context) {
 	ctx, span := s.tracer.Start(ctx, "stale trip check")
 	defer span.End()
 
+	s.queue.beginScan()
+	defer s.queue.endScan()
+
 	trips, err := s.source.ListStaleTrips(ctx, s.staleAfter)
 	if err != nil {
 		if ctx.Err() == nil {

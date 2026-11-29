@@ -127,7 +127,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*Conta
 		httpMetrics,
 	)
 
-	stopActiveTripsMetric, err := telemetry.ObserveActiveTrips(meter, repo)
+	stopActiveTripsMetric, err := telemetry.ObserveActiveTrips(logger, meter, repo)
 	if err != nil {
 		pool.Close()
 		return nil, err
