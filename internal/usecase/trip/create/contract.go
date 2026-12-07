@@ -9,6 +9,10 @@ import (
 	"github.com/ArtemIushin123/template/internal/domain/trip"
 )
 
+type commandTripRepository interface {
+	CreateForCommand(ctx context.Context, commandID uuid.UUID, tr *trip.Trip) (bool, error)
+}
+
 type (
 	tripRepository interface {
 		Create(ctx context.Context, tr *trip.Trip) error
