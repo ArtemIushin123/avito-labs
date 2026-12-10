@@ -1,11 +1,10 @@
 package positions
 
 import (
-	"encoding/json"
+	"context"
 	"io"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"testing"
 	"time"
 
@@ -16,54 +15,83 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/ArtemIushin123/template/internal/gateway/push"
+	pushv1 "github.com/ArtemIushin123/template/internal/generated/push/v1"
 	"github.com/ArtemIushin123/template/internal/infra/telemetry"
 	"github.com/ArtemIushin123/template/internal/model"
 )
 
+type positionPushServer struct {
+	pushv1.UnimplementedPushServiceServer
+	check func(context.Context, *pushv1.SendPushRequest)
+}
+
+func (s positionPushServer) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	s.check(ctx, req)
+	return &pushv1.SendPushResponse{}, nil
+}
+
 func TestPushGatewayContract(t *testing.T) {
 	tr := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
 	propagator := propagation.TraceContext{}
-	old := otel.GetTextMapPropagator()
-	otel.SetTextMapPropagator(propagator)
-	t.Cleanup(func() { otel.SetTextMapPropagator(old) })
-
+	oldPropagator := otel.GetTextMapPropagator()
+	oldProvider := otel.GetTracerProvider()
 	spans := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	otel.SetTextMapPropagator(propagator)
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(oldProvider)
+		otel.SetTextMapPropagator(oldPropagator)
+	})
 	ctx, parent := provider.Tracer("test").Start(t.Context(), "process position")
 	defer parent.End()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/push" || r.Header.Get("Content-Type") != "application/json" {
-			t.Errorf("unexpected push: %s %s %v", r.Method, r.URL, r.Header)
+
+	var listen net.ListenConfig
+	listener, err := listen.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(server, positionPushServer{check: func(ctx context.Context, req *pushv1.SendPushRequest) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		carrier := propagation.MapCarrier{}
+		if headers := md.Get("traceparent"); len(headers) != 0 {
+			carrier["traceparent"] = headers[0]
 		}
-		sc := trace.SpanContextFromContext(propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header)))
+		sc := trace.SpanContextFromContext(propagator.Extract(ctx, carrier))
 		if !sc.IsValid() || sc.TraceID() != parent.SpanContext().TraceID() || sc.SpanID() == parent.SpanContext().SpanID() {
 			t.Error("push is missing its own span in the worker trace")
 		}
-		var payload struct {
-			RequestID   string            `json:"request_id"`
-			RecipientID uuid.UUID         `json:"recipient_id"`
-			Kind        string            `json:"kind"`
-			Data        map[string]string `json:"data"`
+		if _, err := uuid.Parse(req.GetRequestId()); err != nil || req.GetRecipientId() != tr.DriverID.String() ||
+			req.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION || req.GetData()["trip_id"] != tr.TripID.String() {
+			t.Errorf("unexpected push: %v", req)
 		}
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&payload); err != nil || payload.RequestID == "" || payload.RecipientID != tr.DriverID || payload.Kind != "REQUEST_POSITION" || payload.Data["trip_id"] != tr.TripID.String() {
-			t.Errorf("unexpected push body: %+v, %v", payload, err)
-		}
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	t.Cleanup(server.Close)
-	events, err := telemetry.NewPositionRequests(slog.New(slog.NewTextHandler(io.Discard, nil)), noop.NewMeterProvider().Meter("test"))
+	}})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = server.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = listener.Close()
+		<-done
+	})
+
+	meter := noop.NewMeterProvider().Meter("test")
+	events, err := telemetry.NewPositionRequests(slog.New(slog.NewTextHandler(io.Discard, nil)), meter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := push.New(server.URL+"/", time.Second, events)
+	client, err := push.New(listener.Addr().String(), time.Second, events, meter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(client.CloseIdleConnections)
+	t.Cleanup(func() { _ = client.Close() })
 	var gateway pushGateway = client
 	if err := gateway.RequestPosition(ctx, tr); err != nil {
 		t.Fatal(err)
