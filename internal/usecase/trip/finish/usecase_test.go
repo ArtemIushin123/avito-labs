@@ -82,9 +82,21 @@ func TestUsecase_Finish(t *testing.T) {
 					repo.EXPECT().
 						AddStatusHistory(inTx{}, tripID, &active, trip.StatusCompleted, gomock.Any()).
 						Return(nil),
+					repo.EXPECT().EnqueueCompleted(inTx{}, finishedTrip()).Return(nil),
 					events.EXPECT().TripCompleted(outsideTx{}, finishedTrip()),
 				)
 			},
+		},
+		{
+			name: "outbox failure prevents completion",
+			setup: func(repo *MocktripRepository, tx *MocktxManager, _ *MocktripEvents) {
+				expectTx(tx)
+				repo.EXPECT().GetByIDForUpdate(inTx{}, tripID).Return(activeTrip(), nil)
+				repo.EXPECT().Save(inTx{}, finishedTrip()).Return(nil)
+				repo.EXPECT().AddStatusHistory(inTx{}, tripID, gomock.Any(), trip.StatusCompleted, gomock.Any()).Return(nil)
+				repo.EXPECT().EnqueueCompleted(inTx{}, finishedTrip()).Return(errDB)
+			},
+			wantErr: errDB,
 		},
 		{
 			name: "completed trip is not saved again",

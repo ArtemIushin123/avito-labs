@@ -51,7 +51,7 @@ func testClient(t *testing.T, timeout time.Duration, send func(context.Context) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := New(listener.Addr().String(), timeout, events, meter)
+	client, err := New(listener.Addr().String(), timeout, events, meter, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -47,6 +47,9 @@ func (u *Usecase) Finish(ctx context.Context, id uuid.UUID) (*trip.Trip, error) 
 		if err != nil {
 			return fmt.Errorf("add status history: %w", err)
 		}
+		if err = u.repo.EnqueueCompleted(ctx, tr); err != nil {
+			return fmt.Errorf("enqueue completed event: %w", err)
+		}
 		return nil
 	})
 	if err != nil {

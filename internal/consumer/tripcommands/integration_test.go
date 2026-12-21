@@ -35,7 +35,7 @@ import (
 func TestCommandsFromKafka(t *testing.T) {
 	address := os.Getenv("BROKER_BROKERS")
 	if address == "" {
-		t.Fatal("BROKER_BROKERS is not set: use make test-integration with the lab 4 environment")
+		t.Fatal("BROKER_BROKERS is not set: use make test-integration with the lab 5 environment")
 	}
 	brokers := strings.Split(address, ",")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -66,7 +66,7 @@ func TestCommandsFromKafka(t *testing.T) {
 		}
 	})
 	createTrip := create.New(repo, manager, events, time.Now, uuid.New)
-	producer, err := kafka.NewProducer(brokers, pgtest.QueryTimeout, meter, tracer)
+	producer, err := kafka.NewProducer(brokers, pgtest.QueryTimeout, meter, tracer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestPartitionRecoversAfterDLQReturns(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	meter := noop.NewMeterProvider().Meter("test")
 	tracer := sdktrace.NewTracerProvider().Tracer("test")
-	producer, err := kafka.NewProducer(brokers, pgtest.QueryTimeout, meter, tracer)
+	producer, err := kafka.NewProducer(brokers, pgtest.QueryTimeout, meter, tracer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
