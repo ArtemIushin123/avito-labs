@@ -15,29 +15,33 @@ import (
 const idxOneActiveTripPerDriver = "idx_one_active_trip_per_driver"
 
 func (r *Repository) Create(ctx context.Context, tr *trip.Trip) error {
-	executor := r.getExecutor(ctx)
+	_, err := r.insertTrip(ctx, r.tripInsert().Values(fromDomain(tr).values()...))
+	return err
+}
 
-	query, args, err := r.builder.
-		Insert("trips").
-		Columns(tripColumns...).
-		Values(fromDomain(tr).values()...).
-		ToSql()
+func (r *Repository) tripInsert() squirrel.InsertBuilder {
+	return r.builder.Insert("trips").Columns(tripColumns...)
+}
+
+func (r *Repository) insertTrip(ctx context.Context, builder squirrel.InsertBuilder) (bool, error) {
+	query, args, err := builder.ToSql()
 	if err != nil {
-		return fmt.Errorf("build create trip query: %w", err)
+		return false, fmt.Errorf("build create trip query: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
 
-	if _, err = executor.Exec(ctx, query, args...); err != nil {
+	tag, err := r.getExecutor(ctx).Exec(ctx, query, args...)
+	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == idxOneActiveTripPerDriver {
-			return trip.ErrDriverBusy
+			return false, trip.ErrDriverBusy
 		}
-		return fmt.Errorf("create trip: %w", err)
+		return false, fmt.Errorf("create trip: %w", err)
 	}
 
-	return nil
+	return tag.RowsAffected() == 1, nil
 }
 
 func (r *Repository) AddStatusHistory(

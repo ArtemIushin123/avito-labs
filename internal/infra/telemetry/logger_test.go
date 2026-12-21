@@ -121,8 +121,8 @@ func TestNewLogger_NoSpan(t *testing.T) {
 		logger.InfoContext(context.Background(), "service started")
 	})
 
-	if _, ok := records[0]["trace_id"]; ok {
-		t.Errorf("trace_id present without a span: %v", records[0])
+	if len(records) != 1 || records[0]["trace_id"] != "" || records[0]["span_id"] != "" {
+		t.Errorf("empty trace and span fields expected: %v", records)
 	}
 }
 

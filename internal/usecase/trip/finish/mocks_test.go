@@ -56,6 +56,20 @@ func (mr *MocktripRepositoryMockRecorder) AddStatusHistory(ctx, tripID, fromStat
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddStatusHistory", reflect.TypeOf((*MocktripRepository)(nil).AddStatusHistory), ctx, tripID, fromStatus, toStatus, reason)
 }
 
+// EnqueueCompleted mocks base method.
+func (m *MocktripRepository) EnqueueCompleted(ctx context.Context, tr *trip.Trip) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnqueueCompleted", ctx, tr)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// EnqueueCompleted indicates an expected call of EnqueueCompleted.
+func (mr *MocktripRepositoryMockRecorder) EnqueueCompleted(ctx, tr any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnqueueCompleted", reflect.TypeOf((*MocktripRepository)(nil).EnqueueCompleted), ctx, tr)
+}
+
 // GetByIDForUpdate mocks base method.
 func (m *MocktripRepository) GetByIDForUpdate(ctx context.Context, id uuid.UUID) (*trip.Trip, error) {
 	m.ctrl.T.Helper()

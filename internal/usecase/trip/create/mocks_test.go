@@ -18,6 +18,45 @@ import (
 	gomock "go.uber.org/mock/gomock"
 )
 
+// MockcommandTripRepository is a mock of commandTripRepository interface.
+type MockcommandTripRepository struct {
+	ctrl     *gomock.Controller
+	recorder *MockcommandTripRepositoryMockRecorder
+	isgomock struct{}
+}
+
+// MockcommandTripRepositoryMockRecorder is the mock recorder for MockcommandTripRepository.
+type MockcommandTripRepositoryMockRecorder struct {
+	mock *MockcommandTripRepository
+}
+
+// NewMockcommandTripRepository creates a new mock instance.
+func NewMockcommandTripRepository(ctrl *gomock.Controller) *MockcommandTripRepository {
+	mock := &MockcommandTripRepository{ctrl: ctrl}
+	mock.recorder = &MockcommandTripRepositoryMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockcommandTripRepository) EXPECT() *MockcommandTripRepositoryMockRecorder {
+	return m.recorder
+}
+
+// CreateForCommand mocks base method.
+func (m *MockcommandTripRepository) CreateForCommand(ctx context.Context, commandID uuid.UUID, tr *trip.Trip) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateForCommand", ctx, commandID, tr)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateForCommand indicates an expected call of CreateForCommand.
+func (mr *MockcommandTripRepositoryMockRecorder) CreateForCommand(ctx, commandID, tr any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateForCommand", reflect.TypeOf((*MockcommandTripRepository)(nil).CreateForCommand), ctx, commandID, tr)
+}
+
 // MocktripRepository is a mock of tripRepository interface.
 type MocktripRepository struct {
 	ctrl     *gomock.Controller

@@ -325,6 +325,10 @@ func TestFinish_Concurrent(t *testing.T) {
 		t.Fatalf("got %d successes and %d ErrTripCompleted, want 1 and 1", ok, completed)
 	}
 
+	var eventCount int
+	if err := pool.QueryRow(t.Context(), "SELECT count(*) FROM outbox_events WHERE aggregate_id=$1", tr.ID).Scan(&eventCount); err != nil || eventCount != 1 {
+		t.Fatalf("events=%d err=%v", eventCount, err)
+	}
 	var finishedRows int
 	for _, h := range readHistory(t, pool, tr.ID) {
 		if h.to == "completed" {
@@ -333,5 +337,49 @@ func TestFinish_Concurrent(t *testing.T) {
 	}
 	if finishedRows != 1 {
 		t.Errorf("history has %d 'completed' rows, want 1", finishedRows)
+	}
+}
+
+func TestFinishOutboxRollback(t *testing.T) {
+	pool := pgtest.Pool(t)
+	repo := triprepo.New(pool, pgtest.QueryTimeout)
+	tx := transaction.New(pool, pgtest.QueryTimeout)
+	tr := pgtest.NewTrip(t)
+	pgtest.DeleteTrips(t, pool, tr.ID)
+	ctx, cancel := context.WithTimeout(t.Context(), pgtest.QueryTimeout)
+	defer cancel()
+	if err := repo.Create(ctx, tr); err != nil {
+		t.Fatal(err)
+	}
+	abort := errors.New("rollback after insert")
+	err := tx.Do(ctx, func(ctx context.Context) error {
+		current, _ := transaction.CheckTransaction(ctx)
+		if err := tr.Finish(tr.StartedAt.Add(time.Minute)); err != nil {
+			return err
+		}
+		if err := repo.Save(ctx, tr); err != nil {
+			return err
+		}
+		active := trip.StatusActive
+		if err := repo.AddStatusHistory(ctx, tr.ID, &active, tr.Status, nil); err != nil {
+			return err
+		}
+		if err := repo.EnqueueCompleted(ctx, tr); err != nil {
+			return err
+		}
+		var id uuid.UUID
+		if err := current.QueryRow(ctx, `SELECT id FROM outbox_events WHERE aggregate_id=$1 AND id::text=payload->>'event_id'`, tr.ID).Scan(&id); err != nil {
+			return err
+		}
+		return abort
+	})
+	if !errors.Is(err, abort) {
+		t.Fatal(err)
+	}
+	var status string
+	var count int
+	err = pool.QueryRow(ctx, `SELECT status,(SELECT count(*) FROM outbox_events WHERE aggregate_id=$1) FROM trips WHERE id=$1`, tr.ID).Scan(&status, &count)
+	if err != nil || count != 0 || status != string(trip.StatusActive) || len(readHistory(t, pool, tr.ID)) != 0 {
+		t.Fatalf("status=%s events=%d err=%v", status, count, err)
 	}
 }
