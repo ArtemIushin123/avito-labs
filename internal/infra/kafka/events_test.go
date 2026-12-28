@@ -16,6 +16,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/ArtemIushin123/template/internal/domain/trip"
+	"github.com/ArtemIushin123/template/internal/model"
 )
 
 func TestTripCompletedEvent(t *testing.T) {
@@ -34,8 +35,7 @@ func TestTripCompletedEvent(t *testing.T) {
 			meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
 			var logs bytes.Buffer
 			producer := NewMockpublisher(gomock.NewController(t))
-			events, err := NewTripEvents(producer, "trip.events.v1", slog.New(slog.NewJSONHandler(&logs, nil)), meter,
-				func() time.Time { return occurredAt })
+			events, err := NewTripEvents(producer, "trip.events.v1", slog.New(slog.NewJSONHandler(&logs, nil)), meter)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -43,7 +43,13 @@ func TestTripCompletedEvent(t *testing.T) {
 				assertCompletedEvent(t, message, completed, occurredAt)
 				return tc.err
 			})
-			events.TripCompleted(t.Context(), completed)
+			event, err := model.CompletedEvent(completed, occurredAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = events.PublishEvent(t.Context(), event); !errors.Is(err, tc.err) {
+				t.Fatal(err)
+			}
 			if (logs.Len() != 0) != (tc.err != nil) || tc.err != nil && !bytes.Contains(logs.Bytes(), []byte(`"level":"ERROR"`)) {
 				t.Fatalf("unexpected logs %q", logs.String())
 			}
@@ -56,7 +62,7 @@ func TestTripCompletedEvent(t *testing.T) {
 			result, _ := point.Attributes.Value("result")
 			eventType, _ := point.Attributes.Value("event_type")
 			if counter.Name != "tripgo.events.published" || point.Value != 1 ||
-				result.AsString() != tc.result || eventType.AsString() != completedType {
+				result.AsString() != tc.result || eventType.AsString() != model.CompletedType {
 				t.Fatalf("unexpected counter: %+v", counter)
 			}
 		})
@@ -65,7 +71,7 @@ func TestTripCompletedEvent(t *testing.T) {
 
 func assertCompletedEvent(t *testing.T, message broker.Message, completed *trip.Trip, occurredAt time.Time) {
 	t.Helper()
-	var event TripCompletedEvent
+	var event model.TripCompletedEvent
 	if err := json.Unmarshal(message.Value, &event); err != nil {
 		t.Fatal(err)
 	}
@@ -78,10 +84,27 @@ func assertCompletedEvent(t *testing.T, message broker.Message, completed *trip.
 		headers["content-type"] != "application/json" {
 		t.Fatalf("unexpected routing or headers: %v", message)
 	}
-	if event.EventID == uuid.Nil || event.EventType != completedType || event.TripID != completed.ID ||
+	if event.EventID == uuid.Nil || event.EventType != model.CompletedType || event.TripID != completed.ID ||
 		event.UserID != completed.UserID || event.DriverID != completed.DriverID || event.Price != completed.Price ||
 		event.StartedAt != completed.StartedAt.UTC() || event.FinishedAt != completed.FinishedAt.UTC() ||
 		event.OccurredAt != occurredAt.UTC() {
 		t.Fatalf("unexpected body: %s", message.Value)
+	}
+}
+
+func TestKafkaRetryClassification(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		retry bool
+	}{
+		{broker.WriteErrors{broker.LeaderNotAvailable}, true},
+		{broker.RequestTimedOut, true},
+		{context.Canceled, false},
+		{broker.TopicAuthorizationFailed, false},
+		{broker.MessageSizeTooLarge, false},
+	} {
+		if _, ok := classify(tc.err); ok != tc.retry {
+			t.Errorf("%v: retry=%v", tc.err, ok)
+		}
 	}
 }

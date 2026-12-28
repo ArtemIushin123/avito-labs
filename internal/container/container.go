@@ -30,9 +30,11 @@ import (
 	hcreate "github.com/ArtemIushin123/template/internal/http/trip/create"
 	hfinish "github.com/ArtemIushin123/template/internal/http/trip/finish"
 	hget "github.com/ArtemIushin123/template/internal/http/trip/get"
+	"github.com/ArtemIushin123/template/internal/infra/clock"
 	"github.com/ArtemIushin123/template/internal/infra/kafka"
 	"github.com/ArtemIushin123/template/internal/infra/postgres"
 	"github.com/ArtemIushin123/template/internal/infra/postgres/transaction"
+	"github.com/ArtemIushin123/template/internal/infra/retry"
 	"github.com/ArtemIushin123/template/internal/infra/telemetry"
 	triprepo "github.com/ArtemIushin123/template/internal/repository/trip"
 	uposition "github.com/ArtemIushin123/template/internal/usecase/position/create"
@@ -40,6 +42,7 @@ import (
 	ucreate "github.com/ArtemIushin123/template/internal/usecase/trip/create"
 	ufinish "github.com/ArtemIushin123/template/internal/usecase/trip/finish"
 	uget "github.com/ArtemIushin123/template/internal/usecase/trip/get"
+	"github.com/ArtemIushin123/template/internal/worker/outbox"
 	"github.com/ArtemIushin123/template/internal/worker/positions"
 )
 
@@ -52,6 +55,7 @@ type Container struct {
 	GRPC   *grpcserver.Server
 	Logger *slog.Logger
 
+	outbox                *outbox.Worker
 	pushClient            *push.Client
 	producer              *kafka.Producer
 	consumer              *kafka.Consumer
@@ -108,7 +112,12 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *Con
 	if err != nil {
 		return nil, fmt.Errorf("create trip events: %w", err)
 	}
-	producer, err := kafka.NewProducer(cfg.BrokerBrokers, cfg.BrokerRequestTimeout, meter, tracer)
+	policy := brokerPolicy(cfg)
+	brokerRetry, err := retry.New(policy, clock.Clock{}, "kafka", meter)
+	if err != nil {
+		return nil, err
+	}
+	producer, err := kafka.NewProducer(cfg.BrokerBrokers, cfg.BrokerRequestTimeout, meter, tracer, brokerRetry)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +126,12 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *Con
 			_ = producer.Close()
 		}
 	}()
-	brokerEvents, err := kafka.NewTripEvents(producer, cfg.TripEventsTopic, logger, meter, now)
+
+	protection, err := pushProtection(cfg, meter)
+	if err != nil {
+		return nil, err
+	}
+	brokerEvents, err := kafka.NewTripEvents(producer, cfg.TripEventsTopic, logger, meter)
 	if err != nil {
 		return nil, err
 	}
@@ -133,12 +147,17 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *Con
 	manager := transaction.New(pool, cfg.DatabaseTransactionTimeout)
 	repo := triprepo.New(pool, cfg.DatabaseQueryTimeout)
 
+	batchTimeout := cfg.DatabaseTransactionTimeout + time.Duration(cfg.OutboxBatchSize)*(cfg.BrokerRequestTimeout+cfg.DatabaseQueryTimeout)
+	publisher, err := outbox.New(repo, transaction.New(pool, batchTimeout), brokerEvents, policy, meter)
+	if err != nil {
+		return nil, err
+	}
 	createUsecase := ucreate.New(repo, manager, events, now, uuid.New)
 	commandHandler, err := tripcommands.New(ucreate.NewCommand(createUsecase, repo), producer, cfg.TripCommandsDLQTopic, logger, meter)
 	if err != nil {
 		return nil, err
 	}
-	finishUsecase := ufinish.New(repo, manager, completionEvents{telemetry: events, kafka: brokerEvents}, now)
+	finishUsecase := ufinish.New(repo, manager, events, now)
 	getUsecase := uget.New(repo)
 	positionQueue := positions.NewQueue(cfg.PositionQueueSize, positionRequests)
 	positionUsecase := uposition.New(repo, manager, events, positionQueue, now)
@@ -167,7 +186,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *Con
 	if err != nil {
 		return nil, err
 	}
-	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, positionRequests, meter)
+	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, positionRequests, meter, &protection)
 	if err != nil {
 		stopActiveTripsMetric()
 		return nil, fmt.Errorf("create push client: %w", err)
@@ -188,12 +207,15 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *Con
 		_ = stopGroupLag()
 		return nil, err
 	}
+
+	publisher.Start(backgroundCtx, clock.Clock{}, cfg.OutboxPollInterval, cfg.OutboxBatchSize, logger)
 	positionWorkers := positions.StartPool(backgroundCtx, positionQueue, pushClient, positionRequests,
 		logger, tracer, cfg.PositionWorkers, cfg.PushRequestTimeout)
 	positionScanner := positions.StartScanner(backgroundCtx, positionQueue, repo, logger,
 		tracer, cfg.PositionCheckInterval, cfg.PositionStaleAfter)
 
 	return &Container{
+		outbox: publisher,
 		Server: &http.Server{
 			Addr:              cfg.HTTPAddr,
 			Handler:           handler,
@@ -227,6 +249,9 @@ func (c *Container) Shutdown(ctx context.Context) error {
 		}
 	}
 	if err := <-grpcDone; err != nil {
+		shutdownErrors = append(shutdownErrors, err)
+	}
+	if err := c.outbox.Shutdown(ctx); err != nil {
 		shutdownErrors = append(shutdownErrors, err)
 	}
 	if err := c.consumer.Shutdown(ctx); err != nil {

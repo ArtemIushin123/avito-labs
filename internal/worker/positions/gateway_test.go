@@ -87,7 +87,7 @@ func TestPushGatewayContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := push.New(listener.Addr().String(), time.Second, events, meter)
+	client, err := push.New(listener.Addr().String(), time.Second, events, meter, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

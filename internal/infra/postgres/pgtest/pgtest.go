@@ -64,7 +64,9 @@ func DeleteTrips(t *testing.T, pool *pgxpool.Pool, ids ...uuid.UUID) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-
+		if _, err := pool.Exec(ctx, "DELETE FROM outbox_events WHERE aggregate_id = ANY($1)", ids); err != nil {
+			t.Errorf("cleanup outbox: %v", err)
+		}
 		if _, err := pool.Exec(ctx, "DELETE FROM trips WHERE id = ANY($1)", ids); err != nil {
 			t.Errorf("cleanup trips: %v", err)
 		}

@@ -12,6 +12,7 @@ import (
 type (
 	tripRepository interface {
 		GetByIDForUpdate(ctx context.Context, id uuid.UUID) (*trip.Trip, error)
+		EnqueueCompleted(ctx context.Context, tr *trip.Trip) error
 		Save(ctx context.Context, trip *trip.Trip) error
 		AddStatusHistory(ctx context.Context, tripID uuid.UUID, fromStatus *trip.Status, toStatus trip.Status, reason *string) error
 	}

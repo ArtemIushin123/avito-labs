@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"time"
@@ -42,6 +43,24 @@ type Config struct {
 	TripCommandsTopic    string        `env:"TRIP_COMMANDS_TOPIC" env-required:"true"`
 	TripCommandsDLQTopic string        `env:"TRIP_COMMANDS_DLQ_TOPIC" env-required:"true"`
 	ConsumerGroup        string        `env:"CONSUMER_GROUP" env-required:"true"`
+
+	PushRetryMaxAttempts        int           `env:"PUSH_RETRY_MAX_ATTEMPTS" env-required:"true"`
+	PushBackoffInitial          time.Duration `env:"PUSH_BACKOFF_INITIAL" env-required:"true"`
+	PushBackoffMax              time.Duration `env:"PUSH_BACKOFF_MAX" env-required:"true"`
+	PushBackoffMultiplier       float64       `env:"PUSH_BACKOFF_MULTIPLIER" env-required:"true"`
+	PushBackoffJitter           float64       `env:"PUSH_BACKOFF_JITTER" env-required:"true"`
+	BrokerRetryMaxAttempts      int           `env:"BROKER_RETRY_MAX_ATTEMPTS" env-required:"true"`
+	BrokerBackoffInitial        time.Duration `env:"BROKER_BACKOFF_INITIAL" env-required:"true"`
+	BrokerBackoffMax            time.Duration `env:"BROKER_BACKOFF_MAX" env-required:"true"`
+	BrokerBackoffMultiplier     float64       `env:"BROKER_BACKOFF_MULTIPLIER" env-required:"true"`
+	BrokerBackoffJitter         float64       `env:"BROKER_BACKOFF_JITTER" env-required:"true"`
+	PushRateLimitRPS            int           `env:"PUSH_RATE_LIMIT_RPS" env-required:"true"`
+	PushRateLimitBurst          int           `env:"PUSH_RATE_LIMIT_BURST" env-required:"true"`
+	PushBreakerFailureThreshold int           `env:"PUSH_BREAKER_FAILURE_THRESHOLD" env-required:"true"`
+	PushBreakerOpenTimeout      time.Duration `env:"PUSH_BREAKER_OPEN_TIMEOUT" env-required:"true"`
+	PushBreakerSuccessThreshold int           `env:"PUSH_BREAKER_SUCCESS_THRESHOLD" env-required:"true"`
+	OutboxPollInterval          time.Duration `env:"OUTBOX_POLL_INTERVAL" env-required:"true"`
+	OutboxBatchSize             int           `env:"OUTBOX_BATCH_SIZE" env-required:"true"`
 }
 
 func Load() (*Config, error) {
@@ -63,6 +82,12 @@ func validate(config *Config) error {
 		name  string
 		value time.Duration
 	}{
+		{"PUSH_BACKOFF_INITIAL", config.PushBackoffInitial},
+		{"PUSH_BACKOFF_MAX", config.PushBackoffMax},
+		{"BROKER_BACKOFF_INITIAL", config.BrokerBackoffInitial},
+		{"BROKER_BACKOFF_MAX", config.BrokerBackoffMax},
+		{"PUSH_BREAKER_OPEN_TIMEOUT", config.PushBreakerOpenTimeout},
+		{"OUTBOX_POLL_INTERVAL", config.OutboxPollInterval},
 		{"HTTP_READ_TIMEOUT", config.HTTPReadTimeout},
 		{"HTTP_READ_HEADER_TIMEOUT", config.HTTPReadHeaderTimeout},
 		{"HTTP_WRITE_TIMEOUT", config.HTTPWriteTimeout},
@@ -119,6 +144,41 @@ func validate(config *Config) error {
 	}
 	if len(config.BrokerBrokers) == 0 {
 		return fmt.Errorf("BROKER_BROKERS must not be empty")
+	}
+	return validateResilience(config)
+}
+
+func validateResilience(c *Config) error {
+	for name, value := range map[string]int{
+		"PUSH_RETRY_MAX_ATTEMPTS":        c.PushRetryMaxAttempts,
+		"BROKER_RETRY_MAX_ATTEMPTS":      c.BrokerRetryMaxAttempts,
+		"PUSH_RATE_LIMIT_RPS":            c.PushRateLimitRPS,
+		"PUSH_RATE_LIMIT_BURST":          c.PushRateLimitBurst,
+		"PUSH_BREAKER_FAILURE_THRESHOLD": c.PushBreakerFailureThreshold,
+		"PUSH_BREAKER_SUCCESS_THRESHOLD": c.PushBreakerSuccessThreshold,
+		"OUTBOX_BATCH_SIZE":              c.OutboxBatchSize,
+	} {
+		if value <= 0 {
+			return fmt.Errorf("%s must be positive", name)
+		}
+	}
+	for _, p := range []struct {
+		prefix             string
+		initial, max       time.Duration
+		multiplier, jitter float64
+	}{
+		{"PUSH", c.PushBackoffInitial, c.PushBackoffMax, c.PushBackoffMultiplier, c.PushBackoffJitter},
+		{"BROKER", c.BrokerBackoffInitial, c.BrokerBackoffMax, c.BrokerBackoffMultiplier, c.BrokerBackoffJitter},
+	} {
+		if p.initial > p.max {
+			return fmt.Errorf("%s_BACKOFF_MAX must be >= initial", p.prefix)
+		}
+		if !(p.multiplier > 1) || math.IsInf(p.multiplier, 1) {
+			return fmt.Errorf("%s_BACKOFF_MULTIPLIER must be finite and > 1", p.prefix)
+		}
+		if !(p.jitter > 0 && p.jitter <= 1) {
+			return fmt.Errorf("%s_BACKOFF_JITTER must be in (0,1]", p.prefix)
+		}
 	}
 	return nil
 }
