@@ -13,7 +13,15 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"github.com/ArtemIushin123/template/internal/config"
+	"github.com/ArtemIushin123/template/internal/consumer/tripcommands"
 	"github.com/ArtemIushin123/template/internal/gateway/push"
+	grpcserver "github.com/ArtemIushin123/template/internal/grpc/server"
+	grpctrip "github.com/ArtemIushin123/template/internal/grpc/trip"
+	gadd "github.com/ArtemIushin123/template/internal/grpc/trip/addposition"
+	gcreate "github.com/ArtemIushin123/template/internal/grpc/trip/create"
+	gfinish "github.com/ArtemIushin123/template/internal/grpc/trip/finish"
+	gget "github.com/ArtemIushin123/template/internal/grpc/trip/get"
+	glist "github.com/ArtemIushin123/template/internal/grpc/trip/listpositions"
 	"github.com/ArtemIushin123/template/internal/http/health"
 	"github.com/ArtemIushin123/template/internal/http/middleware"
 	hposition "github.com/ArtemIushin123/template/internal/http/position/create"
@@ -22,6 +30,7 @@ import (
 	hcreate "github.com/ArtemIushin123/template/internal/http/trip/create"
 	hfinish "github.com/ArtemIushin123/template/internal/http/trip/finish"
 	hget "github.com/ArtemIushin123/template/internal/http/trip/get"
+	"github.com/ArtemIushin123/template/internal/infra/kafka"
 	"github.com/ArtemIushin123/template/internal/infra/postgres"
 	"github.com/ArtemIushin123/template/internal/infra/postgres/transaction"
 	"github.com/ArtemIushin123/template/internal/infra/telemetry"
@@ -40,13 +49,17 @@ const instrumentationName = "github.com/ArtemIushin123/template"
 
 type Container struct {
 	Server *http.Server
+	GRPC   *grpcserver.Server
 	Logger *slog.Logger
 
 	pushClient            *push.Client
+	producer              *kafka.Producer
+	consumer              *kafka.Consumer
 	positionWorkers       *positions.Pool
 	positionScanner       *positions.Scanner
 	db                    *pgxpool.Pool
 	stopActiveTripsMetric func()
+	stopGroupLag          func() error
 	shutdownTelemetry     func(context.Context) error
 }
 
@@ -71,7 +84,7 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 	return c, nil
 }
 
-func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*Container, error) {
+func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *Container, err error) {
 	pool, err := postgres.NewPool(ctx, postgres.Config{
 		URL:             cfg.DatabaseURL,
 		MaxConns:        cfg.DatabaseMaxConns,
@@ -82,46 +95,69 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*Conta
 	if err != nil {
 		return nil, fmt.Errorf("create pool: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			pool.Close()
+		}
+	}()
 
 	meter := otel.Meter(instrumentationName)
+	tracer := otel.Tracer(instrumentationName)
 
 	events, err := telemetry.NewTripEvents(logger, meter)
 	if err != nil {
-		pool.Close()
 		return nil, fmt.Errorf("create trip events: %w", err)
+	}
+	producer, err := kafka.NewProducer(cfg.BrokerBrokers, cfg.BrokerRequestTimeout, meter, tracer)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = producer.Close()
+		}
+	}()
+	brokerEvents, err := kafka.NewTripEvents(producer, cfg.TripEventsTopic, logger, meter, now)
+	if err != nil {
+		return nil, err
 	}
 	httpMetrics, err := middleware.NewMetrics(meter)
 	if err != nil {
-		pool.Close()
 		return nil, fmt.Errorf("create http metrics: %w", err)
 	}
 
 	positionRequests, err := telemetry.NewPositionRequests(logger, meter)
 	if err != nil {
-		pool.Close()
 		return nil, fmt.Errorf("create position request metrics: %w", err)
 	}
-	pushClient, err := push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout, positionRequests)
-	if err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("create push client: %w", err)
-	}
-
 	manager := transaction.New(pool, cfg.DatabaseTransactionTimeout)
 	repo := triprepo.New(pool, cfg.DatabaseQueryTimeout)
 
 	createUsecase := ucreate.New(repo, manager, events, now, uuid.New)
-	finishUsecase := ufinish.New(repo, manager, events, now)
+	commandHandler, err := tripcommands.New(ucreate.NewCommand(createUsecase, repo), producer, cfg.TripCommandsDLQTopic, logger, meter)
+	if err != nil {
+		return nil, err
+	}
+	finishUsecase := ufinish.New(repo, manager, completionEvents{telemetry: events, kafka: brokerEvents}, now)
 	getUsecase := uget.New(repo)
 	positionQueue := positions.NewQueue(cfg.PositionQueueSize, positionRequests)
 	positionUsecase := uposition.New(repo, manager, events, positionQueue, now)
+	listPositionsUsecase := upositionlist.New(repo)
+
+	rpc, err := grpcserver.New(grpctrip.New(
+		gcreate.New(createUsecase), gget.New(getUsecase), gfinish.New(finishUsecase),
+		gadd.New(positionUsecase), glist.New(listPositionsUsecase),
+	), logger, meter, tracer)
+	if err != nil {
+		return nil, err
+	}
 
 	handler := router.New(
 		hcreate.New(createUsecase),
 		hget.New(getUsecase),
 		hfinish.New(finishUsecase),
 		hposition.New(positionUsecase),
-		hpositionlist.New(upositionlist.New(repo)),
+		hpositionlist.New(listPositionsUsecase),
 		health.New(pool, cfg.DatabaseConnectTimeout),
 		logger,
 		httpMetrics,
@@ -129,11 +165,29 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*Conta
 
 	stopActiveTripsMetric, err := telemetry.ObserveActiveTrips(logger, meter, repo)
 	if err != nil {
-		pool.Close()
+		return nil, err
+	}
+	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, positionRequests, meter)
+	if err != nil {
+		stopActiveTripsMetric()
+		return nil, fmt.Errorf("create push client: %w", err)
+	}
+	stopGroupLag, err := kafka.ObserveGroupLag(cfg.BrokerBrokers, cfg.ConsumerGroup, cfg.TripCommandsTopic,
+		cfg.BrokerRequestTimeout, meter, logger)
+	if err != nil {
+		stopActiveTripsMetric()
+		_ = pushClient.Close()
 		return nil, err
 	}
 	backgroundCtx := context.WithoutCancel(ctx)
-	tracer := otel.Tracer(instrumentationName)
+	consumer, err := kafka.StartConsumer(backgroundCtx, cfg.BrokerBrokers, cfg.ConsumerGroup,
+		cfg.TripCommandsTopic, cfg.BrokerRequestTimeout, commandHandler.Handle, logger, tracer)
+	if err != nil {
+		stopActiveTripsMetric()
+		_ = pushClient.Close()
+		_ = stopGroupLag()
+		return nil, err
+	}
 	positionWorkers := positions.StartPool(backgroundCtx, positionQueue, pushClient, positionRequests,
 		logger, tracer, cfg.PositionWorkers, cfg.PushRequestTimeout)
 	positionScanner := positions.StartScanner(backgroundCtx, positionQueue, repo, logger,
@@ -149,22 +203,37 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*Conta
 			IdleTimeout:       cfg.HTTPIdleTimeout,
 		},
 		Logger:                logger,
+		GRPC:                  rpc,
 		db:                    pool,
 		pushClient:            pushClient,
+		producer:              producer,
+		consumer:              consumer,
 		positionWorkers:       positionWorkers,
 		positionScanner:       positionScanner,
 		stopActiveTripsMetric: stopActiveTripsMetric,
+		stopGroupLag:          stopGroupLag,
 	}, nil
 }
 
 func (c *Container) Shutdown(ctx context.Context) error {
 	var shutdownErrors []error
 
+	grpcDone := make(chan error, 1)
+	go func() { grpcDone <- c.GRPC.Shutdown(ctx) }()
 	if err := c.Server.Shutdown(ctx); err != nil {
 		shutdownErrors = append(shutdownErrors, fmt.Errorf("graceful shutdown timed out, forcing close: %w", err))
 		if closeErr := c.Server.Close(); closeErr != nil {
 			shutdownErrors = append(shutdownErrors, closeErr)
 		}
+	}
+	if err := <-grpcDone; err != nil {
+		shutdownErrors = append(shutdownErrors, err)
+	}
+	if err := c.consumer.Shutdown(ctx); err != nil {
+		shutdownErrors = append(shutdownErrors, err)
+	}
+	if err := waitForClose(ctx, c.stopGroupLag); err != nil {
+		shutdownErrors = append(shutdownErrors, fmt.Errorf("stop consumer lag metric: %w", err))
 	}
 
 	if err := c.positionScanner.Shutdown(ctx); err != nil {
@@ -173,10 +242,15 @@ func (c *Container) Shutdown(ctx context.Context) error {
 	if err := c.positionWorkers.Shutdown(ctx); err != nil {
 		shutdownErrors = append(shutdownErrors, fmt.Errorf("stop position workers: %w", err))
 	}
-	c.pushClient.CloseIdleConnections()
+	if err := c.pushClient.Close(); err != nil {
+		shutdownErrors = append(shutdownErrors, fmt.Errorf("close push client: %w", err))
+	}
+	if err := waitForClose(ctx, c.producer.Close); err != nil {
+		shutdownErrors = append(shutdownErrors, fmt.Errorf("close kafka producer: %w", err))
+	}
 	c.stopActiveTripsMetric()
-	if err := closePool(ctx, c.db); err != nil {
-		shutdownErrors = append(shutdownErrors, err)
+	if err := waitForClose(ctx, func() error { c.db.Close(); return nil }); err != nil {
+		shutdownErrors = append(shutdownErrors, fmt.Errorf("close pool: %w", err))
 	}
 
 	if err := c.shutdownTelemetry(ctx); err != nil {
@@ -190,17 +264,14 @@ func now() time.Time {
 	return time.Now().UTC()
 }
 
-func closePool(ctx context.Context, pool *pgxpool.Pool) error {
-	done := make(chan struct{})
-	go func() {
-		pool.Close()
-		close(done)
-	}()
+func waitForClose(ctx context.Context, closeResource func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- closeResource() }()
 
 	select {
-	case <-done:
-		return nil
+	case err := <-done:
+		return err
 	case <-ctx.Done():
-		return fmt.Errorf("close pool: %w", ctx.Err())
+		return ctx.Err()
 	}
 }

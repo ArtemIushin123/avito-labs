@@ -9,6 +9,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"google.golang.org/grpc/status"
 )
 
 type PositionRequests struct {
@@ -77,7 +78,8 @@ func (m *PositionRequests) Finished(ctx context.Context, requestID string, elaps
 	result := "success"
 	if err != nil {
 		result = "error"
-		m.logger.WarnContext(ctx, "position request failed", "request_id", requestID, "error", err)
+		m.logger.WarnContext(ctx, "position request failed", "request_id", requestID,
+			"grpc_code", status.Code(err).String(), "error", err)
 	}
 	attrs := metric.WithAttributes(attribute.String("result", result))
 	m.total.Add(ctx, 1, attrs)

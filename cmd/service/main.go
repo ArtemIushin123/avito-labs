@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -28,17 +29,31 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var listen net.ListenConfig
+	grpcListener, err := listen.Listen(ctx, "tcp", cfg.GRPCAddr)
+	if err != nil {
+		return fmt.Errorf("listen grpc: %w", err)
+	}
+	defer func() { _ = grpcListener.Close() }()
+
 	cont, err := container.New(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("container: %w", err)
 	}
 	logger := cont.Logger
 
-	chanErr := make(chan error, 1)
+	chanErr := make(chan error, 2)
 	go func() {
-		chanErr <- cont.Server.ListenAndServe()
+		if err := cont.Server.ListenAndServe(); err != nil {
+			chanErr <- fmt.Errorf("serve http: %w", err)
+		}
 	}()
-	logger.InfoContext(ctx, "service started", "addr", cfg.HTTPAddr)
+	go func() {
+		if err := cont.GRPC.Serve(grpcListener); err != nil {
+			chanErr <- fmt.Errorf("serve grpc: %w", err)
+		}
+	}()
+	logger.InfoContext(ctx, "service started", "http_addr", cfg.HTTPAddr, "grpc_addr", grpcListener.Addr())
 
 	select {
 	case <-ctx.Done():

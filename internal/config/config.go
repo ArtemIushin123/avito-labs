@@ -2,13 +2,15 @@ package config
 
 import (
 	"fmt"
-	"net/url"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/ilyakaznacheev/cleanenv"
 )
 
 type Config struct {
+	GRPCAddr              string        `env:"GRPC_ADDR" env-required:"true"`
 	HTTPAddr              string        `env:"HTTP_ADDR" env-required:"true"`
 	HTTPReadTimeout       time.Duration `env:"HTTP_READ_TIMEOUT" env-required:"true"`
 	HTTPReadHeaderTimeout time.Duration `env:"HTTP_READ_HEADER_TIMEOUT" env-required:"true"`
@@ -31,8 +33,15 @@ type Config struct {
 	PositionStaleAfter    time.Duration `env:"POSITION_STALE_AFTER"`
 	PositionWorkers       int           `env:"POSITION_WORKERS"`
 	PositionQueueSize     int           `env:"POSITION_QUEUE_SIZE"`
-	PushHTTPURL           string        `env:"PUSH_HTTP_URL"`
+	PushGRPCAddr          string        `env:"PUSH_GRPC_ADDR" env-required:"true"`
 	PushRequestTimeout    time.Duration `env:"PUSH_REQUEST_TIMEOUT"`
+
+	BrokerBrokers        []string      `env:"BROKER_BROKERS" env-required:"true"`
+	BrokerRequestTimeout time.Duration `env:"BROKER_REQUEST_TIMEOUT" env-required:"true"`
+	TripEventsTopic      string        `env:"TRIP_EVENTS_TOPIC" env-required:"true"`
+	TripCommandsTopic    string        `env:"TRIP_COMMANDS_TOPIC" env-required:"true"`
+	TripCommandsDLQTopic string        `env:"TRIP_COMMANDS_DLQ_TOPIC" env-required:"true"`
+	ConsumerGroup        string        `env:"CONSUMER_GROUP" env-required:"true"`
 }
 
 func Load() (*Config, error) {
@@ -66,6 +75,7 @@ func validate(config *Config) error {
 		{"POSITION_CHECK_INTERVAL", config.PositionCheckInterval},
 		{"POSITION_STALE_AFTER", config.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", config.PushRequestTimeout},
+		{"BROKER_REQUEST_TIMEOUT", config.BrokerRequestTimeout},
 	}
 
 	for _, c := range checks {
@@ -97,9 +107,18 @@ func validate(config *Config) error {
 	if config.PositionQueueSize <= 0 {
 		return fmt.Errorf("POSITION_QUEUE_SIZE must be > 0, got %d", config.PositionQueueSize)
 	}
-	pushURL, err := url.Parse(config.PushHTTPURL)
-	if err != nil || pushURL.Hostname() == "" || (pushURL.Scheme != "http" && pushURL.Scheme != "https") {
-		return fmt.Errorf("PUSH_HTTP_URL must be an absolute HTTP or HTTPS URL with a host")
+	if host, port, err := net.SplitHostPort(config.PushGRPCAddr); err != nil || host == "" || port == "" {
+		return fmt.Errorf("PUSH_GRPC_ADDR must be a host:port address")
+	}
+	for i, addr := range config.BrokerBrokers {
+		addr = strings.TrimSpace(addr)
+		if host, port, err := net.SplitHostPort(addr); err != nil || host == "" || port == "" {
+			return fmt.Errorf("BROKER_BROKERS must contain comma-separated host:port addresses")
+		}
+		config.BrokerBrokers[i] = addr
+	}
+	if len(config.BrokerBrokers) == 0 {
+		return fmt.Errorf("BROKER_BROKERS must not be empty")
 	}
 	return nil
 }
